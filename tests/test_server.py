@@ -53,22 +53,32 @@ def test_external_host_is_rejected():
     assert response.status_code == 400
 
 
-def test_cross_origin_config_is_rejected():
+def test_foreign_origin_is_rejected_on_config(monkeypatch):
+    # Audit LOW-1: a cross-site page must not rewrite the local config
+    # or burn quota via /api/config/check.
+    monkeypatch.setattr(server.settings, "api_key", "")
+    monkeypatch.setattr(server.settings, "key_source", "none")
     response = client.post(
         "/api/config",
-        json={"api_key": "temporary", "region": "intl", "workspace_id": ""},
+        json={"api_key": "evil", "region": "intl", "workspace_id": ""},
         headers={"origin": "https://evil.example"},
     )
     assert response.status_code == 403
-    response = client.post("/api/config/check", headers={"origin": "https://evil.example"})
+    assert response.json()["ok"] is False
+    assert server.settings.api_key == ""
+    response = client.post(
+        "/api/config/check", headers={"origin": "https://evil.example"}
+    )
     assert response.status_code == 403
 
 
-def test_local_origin_is_allowed():
+def test_local_origin_is_allowed_on_config(monkeypatch):
+    monkeypatch.setattr(server.settings, "api_key", "")
+    monkeypatch.setattr(server.settings, "key_source", "none")
     response = client.post(
         "/api/config",
         json={"api_key": "temporary", "region": "intl", "workspace_id": ""},
-        headers={"origin": "http://127.0.0.1:8765"},
+        headers={"origin": "http://127.0.0.1:8000"},
     )
     assert response.status_code == 200
     assert response.json()["ok"] is True

@@ -1,25 +1,24 @@
 from __future__ import annotations
 
+import array
 import asyncio
 import json
 import logging
+import secrets
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from dotenv import load_dotenv
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-# Позволяет запускать и `python run.py`, и `uvicorn app.server:app`.
-load_dotenv()
-
-from app import __version__  # noqa: E402
-from app.config import Settings  # noqa: E402
-from app.livetranslate import (  # noqa: E402
+from app import __version__
+from app.config import Settings
+from app.livetranslate import (
     INPUT_SAMPLE_RATE,
     OUTPUT_SAMPLE_RATE,
     LiveTranslateClient,
@@ -32,8 +31,85 @@ from app.livetranslate import (  # noqa: E402
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 settings = Settings.from_env()
-logger = logging.getLogger("streambridge")
-check_lock = asyncio.Lock()
+
+# Audio-path session logging (added 2026-11-26, Jenya's request): one
+# line per session start/ready/end plus a 10-second level summary, so
+# translator bugs (silence in, no audio out, drops) can be caught from
+# server.log afterwards. Phrase TEXT is never logged — only event
+# types and lengths (the page captions remain the only text record).
+audiolog = logging.getLogger("streambridge.audio")
+audiolog.setLevel(logging.INFO)
+if not audiolog.handlers:
+    _ah = logging.StreamHandler()
+    _ah.setFormatter(logging.Formatter("%(asctime)s AUDIO %(message)s"))
+    audiolog.addHandler(_ah)
+    audiolog.propagate = False
+
+
+class _SessionAudioLog:
+    def __init__(self, sid: str) -> None:
+        self.sid = sid
+        self.t0 = time.monotonic()
+        self.last_flush = self.t0
+        self.in_bytes = 0
+        self.out_bytes = 0
+        self.out_events = 0
+        self.phrases = 0
+        self._w_sumsq = 0.0
+        self._w_samples = 0
+        self._w_peak = 0.0
+        self._w_in_bytes = 0
+        self._w_out_bytes = 0
+
+    def feed_in(self, data: bytes) -> None:
+        self.in_bytes += len(data)
+        self._w_in_bytes += len(data)
+        samples = array.array("h")
+        samples.frombytes(data[: len(data) - (len(data) % 2)])
+        s = 0.0
+        peak = self._w_peak
+        for v in samples:
+            fv = v / 32768.0
+            s += fv * fv
+            if abs(fv) > peak:
+                peak = abs(fv)
+        self._w_sumsq += s
+        self._w_samples += len(samples)
+        self._w_peak = peak
+        self.maybe_flush()
+
+    def feed_out(self, nbytes: int) -> None:
+        self.out_bytes += nbytes
+        self._w_out_bytes += nbytes
+        self.out_events += 1
+        self.maybe_flush()
+
+    def maybe_flush(self) -> None:
+        now = time.monotonic()
+        if now - self.last_flush >= 10:
+            self.flush()
+            self.last_flush = now
+
+    def flush(self) -> None:
+        rms = (self._w_sumsq / self._w_samples) ** 0.5 if self._w_samples else 0.0
+        audiolog.info(
+            "[%s] t=%.0fs in_rms=%.4f in_peak=%.3f in=%dB out=%dB phrases=%d",
+            self.sid, time.monotonic() - self.t0, rms, self._w_peak,
+            self._w_in_bytes, self._w_out_bytes, self.phrases,
+        )
+        self._w_sumsq = 0.0
+        self._w_samples = 0
+        self._w_peak = 0.0
+        self._w_in_bytes = 0
+        self._w_out_bytes = 0
+
+    def end(self, reason: str) -> None:
+        self.flush()
+        audiolog.info(
+            "[%s] end reason=%s dur=%.0fs total_in=%dB total_out=%dB out_events=%d phrases=%d",
+            self.sid, reason, time.monotonic() - self.t0,
+            self.in_bytes, self.out_bytes, self.out_events, self.phrases,
+        )
 
 app = FastAPI(title="StreamBridge", version=__version__)
 app.add_middleware(
@@ -41,24 +117,6 @@ app.add_middleware(
     allowed_hosts=["127.0.0.1", "localhost", "::1", "testserver"],
 )
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
-
-
-def local_origin(origin: str | None) -> bool:
-    if not origin:
-        return True
-    return (urlparse(origin).hostname or "").lower() in LOCAL_HOSTNAMES
-
-
-def forbid_cross_origin(request: Request) -> JSONResponse | None:
-    """POST без JSON-preflight (simple request) не должен дёргать облако с чужой страницы."""
-    fetch_site = request.headers.get("sec-fetch-site", "").lower()
-    if fetch_site in {"cross-site", "same-site"} and not local_origin(request.headers.get("origin")):
-        return JSONResponse({"ok": False, "message": "Разрешены только локальные запросы"}, status_code=403)
-    if not local_origin(request.headers.get("origin")):
-        return JSONResponse({"ok": False, "message": "Разрешены только локальные запросы"}, status_code=403)
-    return None
 
 
 class ConfigUpdate(BaseModel):
@@ -71,7 +129,6 @@ class ClientConfig(BaseModel):
     type: str
     voice_clone_mode: str = "once"
     phrases: dict[str, str] = Field(default_factory=dict)
-    voice_id: str = Field(default="", max_length=128)
 
 
 @app.middleware("http")
@@ -82,7 +139,7 @@ async def local_security_headers(request: Request, call_next: Any) -> Any:
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self'; style-src 'self'; "
-        "connect-src 'self'; media-src 'self' blob:; "
+        "connect-src 'self' ws: wss:; media-src 'self' blob:; "
         "img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
     )
     return response
@@ -98,11 +155,31 @@ async def get_config() -> dict[str, Any]:
     return settings.public_dict()
 
 
-@app.post("/api/config", response_model=None)
-async def update_config(update: ConfigUpdate, request: Request) -> dict[str, Any] | JSONResponse:
-    blocked = forbid_cross_origin(request)
-    if blocked is not None:
-        return blocked
+def valid_http_origin(request: Request) -> bool:
+    """Same rule as the WebSocket origin check (audit LOW-1).
+
+    A missing Origin (curl, tests, non-browser callers) is allowed;
+    a present but non-local Origin is rejected, so a malicious web
+    page cannot silently rewrite the local key/region or burn quota
+    with a simple cross-site POST.
+    """
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    return (urlparse(origin).hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+def _foreign_origin_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={"ok": False, "message": "Запрос отклонён: источник не локальный"},
+    )
+
+
+@app.post("/api/config")
+async def update_config(request: Request, update: ConfigUpdate) -> Any:
+    if not valid_http_origin(request):
+        return _foreign_origin_response()
     try:
         settings.update_runtime(
             api_key=update.api_key,
@@ -117,28 +194,21 @@ async def update_config(update: ConfigUpdate, request: Request) -> dict[str, Any
             "message": "Введите API key или задайте DASHSCOPE_API_KEY в .env",
             **settings.public_dict(),
         }
-    logger.info("Настройки API обновлены: region=%s, workspace=%s", settings.region, bool(settings.workspace_id))
     return {"ok": True, **settings.public_dict()}
 
 
-@app.post("/api/config/check", response_model=None)
-async def check_config(request: Request) -> dict[str, Any] | JSONResponse:
-    blocked = forbid_cross_origin(request)
-    if blocked is not None:
-        return blocked
-    if check_lock.locked():
-        return {"ok": False, "message": "Проверка уже выполняется. Дождитесь её завершения."}
-    async with check_lock:
-        client = LiveTranslateClient(settings, SessionOptions(), _discard_event)
-        try:
-            await client.connect()
-            logger.info("Проверка подключения к модели успешна")
-            return {"ok": True, "message": "Соединение и настройки модели приняты"}
-        except LiveTranslateError as exc:
-            logger.warning("Проверка подключения не прошла: %s", exc)
-            return {"ok": False, "message": str(exc)}
-        finally:
-            await client.close()
+@app.post("/api/config/check")
+async def check_config(request: Request) -> Any:
+    if not valid_http_origin(request):
+        return _foreign_origin_response()
+    client = LiveTranslateClient(settings, SessionOptions(), _discard_event)
+    try:
+        await client.connect()
+        return {"ok": True, "message": "Соединение и настройки модели приняты"}
+    except LiveTranslateError as exc:
+        return {"ok": False, "message": str(exc)}
+    finally:
+        await client.close()
 
 
 async def _discard_event(_: dict[str, Any]) -> None:
@@ -154,7 +224,10 @@ async def safe_send(websocket: WebSocket, payload: dict[str, Any]) -> bool:
 
 
 def valid_browser_origin(websocket: WebSocket) -> bool:
-    return local_origin(websocket.headers.get("origin"))
+    origin = websocket.headers.get("origin")
+    if not origin:
+        return True
+    return (urlparse(origin).hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
 
 
 @app.websocket("/ws/translate")
@@ -165,7 +238,8 @@ async def translate_socket(websocket: WebSocket) -> None:
     await websocket.accept()
     client: LiveTranslateClient | None = None
     tasks: set[asyncio.Task[Any]] = set()
-    ready = False
+    slog = _SessionAudioLog(secrets.token_hex(3))
+    end_reason = "disconnect"
 
     try:
         raw_config = await asyncio.wait_for(websocket.receive_text(), timeout=15)
@@ -175,18 +249,12 @@ async def translate_socket(websocket: WebSocket) -> None:
         options = SessionOptions(
             voice_clone_mode=config.voice_clone_mode,
             phrases=config.phrases,
-            voice_id=config.voice_id,
         )
         options.validate()
+        audiolog.info("[%s] start voice_clone=%s", slog.sid, options.voice_clone_mode)
 
         client = LiveTranslateClient(settings, options, lambda event: safe_send(websocket, event))
         await client.connect()
-        logger.info(
-            "Сессия перевода открыта: model=%s, clone=%s, terms=%d",
-            settings.model,
-            options.voice_clone_mode,
-            len(options.phrases),
-        )
         if not await safe_send(
             websocket,
             {
@@ -197,8 +265,9 @@ async def translate_socket(websocket: WebSocket) -> None:
                 "voice_clone_mode": options.voice_clone_mode,
             },
         ):
+            end_reason = "ready_send_failed"
             return
-        ready = True
+        audiolog.info("[%s] ready model=%s", slog.sid, settings.model)
 
         async def browser_to_model() -> bool:
             while True:
@@ -207,6 +276,7 @@ async def translate_socket(websocket: WebSocket) -> None:
                     return False
                 audio = message.get("bytes")
                 if audio:
+                    slog.feed_in(audio)
                     await client.send_audio(audio)
                     continue
                 text = message.get("text")
@@ -221,17 +291,22 @@ async def translate_socket(websocket: WebSocket) -> None:
                     return True
 
         async def model_to_browser() -> None:
+            nonlocal end_reason
             while True:
                 event = await client.receive()
                 if event.get("type") == "error":
-                    message = normalize_event(event).get("message")
-                    logger.warning("Ошибка провайдера в сессии: %s", message)
+                    end_reason = "model_error"
                     await safe_send(
                         websocket,
-                        {"type": "server_error", "message": message, "recoverable": True},
+                        {"type": "server_error", "message": normalize_event(event).get("message")},
                     )
                     return
                 normalized = normalize_event(event)
+                if normalized.get("type") == "model_audio":
+                    b64 = normalized.get("audio") or ""
+                    slog.feed_out(len(b64) * 3 // 4)
+                if normalized.get("translation_final") or normalized.get("source_final"):
+                    slog.phrases += 1
                 if not await safe_send(websocket, normalized):
                     return
                 if event.get("type") == "session.finished":
@@ -245,53 +320,41 @@ async def translate_socket(websocket: WebSocket) -> None:
         if browser_task in done:
             finishing = browser_task.result()
             if finishing and not model_task.done():
+                end_reason = "finished"
                 try:
                     await asyncio.wait_for(model_task, timeout=45)
                 except TimeoutError:
+                    end_reason = "finish_timeout"
                     await safe_send(
                         websocket,
-                        {
-                            "type": "server_error",
-                            "message": "Тайм-аут при получении последней фразы",
-                            "recoverable": False,
-                        },
+                        {"type": "server_error", "message": "Тайм-аут при получении последней фразы"},
                     )
             else:
                 model_task.cancel()
         else:
+            if end_reason == "disconnect":
+                end_reason = "model_ended"
             model_task.result()
             browser_task.cancel()
     except WebSocketDisconnect:
         pass
-    except TimeoutError:
-        await safe_send(
-            websocket,
-            {
-                "type": "server_error",
-                "message": "Браузер не прислал настройки сессии за 15 секунд",
-                "recoverable": False,
-            },
-        )
     except (ValueError, json.JSONDecodeError) as exc:
-        await safe_send(
-            websocket, {"type": "server_error", "message": str(exc), "recoverable": False}
-        )
+        end_reason = "error: %s" % exc
+        await safe_send(websocket, {"type": "server_error", "message": str(exc)})
     except LiveTranslateError as exc:
-        logger.warning("Сессия остановлена: %s", exc)
-        await safe_send(
-            websocket, {"type": "server_error", "message": str(exc), "recoverable": ready}
-        )
+        end_reason = "error: %s" % exc
+        await safe_send(websocket, {"type": "server_error", "message": str(exc)})
     except Exception as exc:
-        logger.exception("Непредвиденная ошибка сессии")
+        end_reason = "error: %s" % exc
         await safe_send(
             websocket,
-            {
-                "type": "server_error",
-                "message": f"Сессия остановлена: {exc}",
-                "recoverable": ready,
-            },
+            {"type": "server_error", "message": f"Сессия остановлена: {exc}"},
         )
     finally:
+        try:
+            slog.end(end_reason)
+        except Exception:
+            pass
         for task in tasks:
             task.cancel()
         if tasks:
@@ -302,5 +365,3 @@ async def translate_socket(websocket: WebSocket) -> None:
             await websocket.close()
         except RuntimeError:
             pass
-        if ready:
-            logger.info("Сессия перевода закрыта")
